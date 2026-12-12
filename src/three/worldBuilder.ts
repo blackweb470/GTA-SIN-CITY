@@ -9,15 +9,17 @@ import {
   ROAD_Z_LINES,
   WORLD_HALF_SIZE,
 } from '../game/cityData';
-import type { DistrictId } from '../game/types';
+import type { DistrictId, RoadPoint } from '../game/types';
 import type { ProceduralTextureSet } from './textures';
 
 export interface BuiltWorld {
+  root: THREE.Group;
   landmarkRings: Map<string, THREE.Mesh>;
   barrierGroups: Map<string, { group: THREE.Group; district: DistrictId }>;
   oceanMesh: THREE.Mesh;
   waypointGroup: THREE.Group;
   setWaypointTarget: (x: number, z: number, colorHex: string, visible: boolean) => void;
+  updateRoadPath: (points: RoadPoint[], elapsedTime: number, colorHex: string, visible: boolean) => void;
   updateDistrictGates: (unlocked: DistrictId[]) => void;
   animateWorld: (time: number) => void;
 }
@@ -92,9 +94,13 @@ function createStainedGlassMesh(radius = 2.3): THREE.Mesh {
 }
 
 export function buildSinCityWorld(
-  scene: THREE.Scene,
+  parentScene: THREE.Scene,
   textures: ProceduralTextureSet
 ): BuiltWorld {
+  const root = new THREE.Group();
+  parentScene.add(root);
+  const scene = root;
+
   // === 1. GOLDEN-HOUR MIAMI SKY DOME + SETTING SUN + NATURAL COASTAL PERIMETER ===
   const skyGeo = new THREE.SphereGeometry(540, 24, 16);
   const skyMat = new THREE.ShaderMaterial({
@@ -157,7 +163,7 @@ export function buildSinCityWorld(
     scene.add(cloud);
   }
 
-  scene.fog = new THREE.FogExp2('#e49a80', 0.0038);
+  parentScene.fog = new THREE.FogExp2('#e49a80', 0.0038);
 
   // Extended Turquoise Ocean
   const oceanGeo = new THREE.PlaneGeometry(1150, 1150, 1, 1);
@@ -788,7 +794,126 @@ export function buildSinCityWorld(
     (wpChevron.material as THREE.MeshBasicMaterial).color.set(colorHex);
   };
 
-  // === 7. UNLOCKABLE DISTRICT BARRIER GATES ===
+  // === 6B. ROAD-PAINTED ANIMATED GPS ARROW PATH (CHEVRONS + ROAD RIBBON ON ASPHALT) ===
+  const roadPathGroup = new THREE.Group();
+  roadPathGroup.visible = false;
+  scene.add(roadPathGroup);
+
+  const chevronShape = new THREE.Shape();
+  // Shape space: -Y maps to +Z after rotateX(-Math.PI/2), so tip at (0, -1.55) points along +Z
+  chevronShape.moveTo(0, -1.55);
+  chevronShape.lineTo(1.55, 0.35);
+  chevronShape.lineTo(0.82, 0.65);
+  chevronShape.lineTo(0, -0.32);
+  chevronShape.lineTo(-0.82, 0.65);
+  chevronShape.lineTo(-1.55, 0.35);
+  chevronShape.closePath();
+
+  const chevronGeo = new THREE.ShapeGeometry(chevronShape);
+  chevronGeo.rotateX(-Math.PI * 0.5);
+
+  const CHEVRON_POOL_COUNT = 54;
+  const chevronMeshes: { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }[] = [];
+  for (let i = 0; i < CHEVRON_POOL_COUNT; i++) {
+    const mat = new THREE.MeshBasicMaterial({
+      color: '#fde047',
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    const mesh = new THREE.Mesh(chevronGeo, mat);
+    mesh.visible = false;
+    roadPathGroup.add(mesh);
+    chevronMeshes.push({ mesh, mat });
+  }
+
+  const RIBBON_POOL_COUNT = 16;
+  const ribbonGeo = new THREE.PlaneGeometry(1.45, 1);
+  ribbonGeo.rotateX(-Math.PI * 0.5);
+  const ribbonMat = new THREE.MeshBasicMaterial({
+    color: '#fde047',
+    transparent: true,
+    opacity: 0.26,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  const ribbonMeshes: THREE.Mesh[] = [];
+  for (let i = 0; i < RIBBON_POOL_COUNT; i++) {
+    const mesh = new THREE.Mesh(ribbonGeo, ribbonMat);
+    mesh.visible = false;
+    roadPathGroup.add(mesh);
+    ribbonMeshes.push(mesh);
+  }
+
+  const updateRoadPath = (
+    points: RoadPoint[],
+    elapsedTime: number,
+    colorHex: string,
+    visible: boolean
+  ) => {
+    if (!visible || points.length < 2) {
+      roadPathGroup.visible = false;
+      return;
+    }
+    roadPathGroup.visible = true;
+    ribbonMat.color.set(colorHex);
+
+    // Hide all pooled meshes first
+    for (let i = 0; i < RIBBON_POOL_COUNT; i++) ribbonMeshes[i].visible = false;
+    for (let i = 0; i < CHEVRON_POOL_COUNT; i++) chevronMeshes[i].mesh.visible = false;
+
+    const spacing = 5.4;
+    const scrollPhase = (elapsedTime * 7.2) % spacing;
+    let chevronIdx = 0;
+    let ribbonIdx = 0;
+    let cumulativeDist = 0;
+
+    for (let s = 0; s < points.length - 1; s++) {
+      const a = points[s];
+      const b = points[s + 1];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const segLen = Math.hypot(dx, dz);
+      if (segLen < 0.8) continue;
+
+      const yaw = Math.atan2(dx, dz);
+
+      // Lay translucent glowing road ribbon along the segment
+      if (ribbonIdx < RIBBON_POOL_COUNT) {
+        const rib = ribbonMeshes[ribbonIdx++];
+        rib.visible = true;
+        rib.position.set((a.x + b.x) * 0.5, 0.08, (a.z + b.z) * 0.5);
+        rib.rotation.y = yaw;
+        rib.scale.set(1, 1, segLen);
+      }
+
+      // March forward-flowing glowing chevron arrows along the road segment
+      let offset = scrollPhase - (cumulativeDist % spacing);
+      if (offset < 0) offset += spacing;
+      for (let d = offset; d <= segLen - 0.8 && chevronIdx < CHEVRON_POOL_COUNT; d += spacing) {
+        const totalD = cumulativeDist + d;
+        // Skip right under the player's feet (< 2.4m) so arrows guide cleanly ahead
+        if (totalD < 2.4) continue;
+        const t = d / segLen;
+        const slot = chevronMeshes[chevronIdx++];
+        slot.mesh.visible = true;
+        slot.mesh.position.set(a.x + dx * t, 0.11, a.z + dz * t);
+        slot.mesh.rotation.y = yaw;
+        const wave = 0.5 + 0.5 * Math.sin(elapsedTime * 5.2 - totalD * 0.32);
+        slot.mat.color.set(colorHex);
+        slot.mat.opacity = 0.58 + wave * 0.38;
+        const scale = 0.94 + wave * 0.14;
+        slot.mesh.scale.set(scale, 1, scale);
+      }
+
+      cumulativeDist += segLen;
+    }
+  };
+
+  // === 7. UNLOCKABLE DISTRICT BARRIER GATES (ALL BLOCKS OPEN BY DEFAULT) ===
   const barrierGroups = new Map<string, { group: THREE.Group; district: DistrictId }>();
   const stripeMat = new THREE.MeshStandardMaterial({
     color: '#ef4444',
@@ -862,11 +987,13 @@ export function buildSinCityWorld(
   };
 
   return {
+    root,
     landmarkRings,
     barrierGroups,
     oceanMesh,
     waypointGroup,
     setWaypointTarget,
+    updateRoadPath,
     updateDistrictGates,
     animateWorld,
   };

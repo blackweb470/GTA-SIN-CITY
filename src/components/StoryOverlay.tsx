@@ -219,12 +219,12 @@ export const CutsceneOverlay: React.FC<CutsceneOverlayProps> = ({ scene, onFinis
       data-testid="cutscene-overlay"
       className="fixed inset-0 z-30 flex flex-col justify-between pointer-events-none select-none"
     >
-      <div className="h-[11vh] min-h-[68px] bg-[#0b0714]/96 border-b border-amber-300/25 px-6 flex items-center justify-between pointer-events-auto">
-        <div>
-          <div className="text-[11px] font-mono-num uppercase tracking-[0.22em] text-amber-300 font-bold">
+      <div className="min-h-[60px] sm:h-[11vh] sm:min-h-[68px] bg-[#0b0714]/96 border-b border-amber-300/25 px-3.5 sm:px-6 py-2.5 flex items-center justify-between gap-2 pointer-events-auto">
+        <div className="min-w-0">
+          <div className="text-[10px] sm:text-[11px] font-mono-num uppercase tracking-[0.18em] text-amber-300 font-bold truncate">
             {scene.chapterLabel}
           </div>
-          <h2 className="font-display text-2xl font-extrabold uppercase tracking-wide text-white leading-tight">
+          <h2 className="font-display text-lg sm:text-2xl font-extrabold uppercase tracking-wide text-white leading-tight truncate">
             {scene.title}
           </h2>
         </div>
@@ -232,31 +232,35 @@ export const CutsceneOverlay: React.FC<CutsceneOverlayProps> = ({ scene, onFinis
         <button
           type="button"
           onClick={onFinish}
-          className="px-3.5 py-1.5 rounded bg-white/10 hover:bg-white/20 border border-white/20 text-xs font-bold uppercase tracking-wider text-slate-200 cursor-pointer"
+          className="shrink-0 px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 border border-white/20 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-200 cursor-pointer"
         >
-          Skip Scene [ESC]
+          Skip
         </button>
       </div>
 
-      <div className="bg-[#0b0714]/96 border-t-2 border-cyan-400/50 px-6 py-4 pointer-events-auto">
-        <div className="max-w-4xl mx-auto flex items-center gap-5">
-          <CharacterPortrait portrait={currentLine.portrait} />
-
-          <div className="flex-1 min-w-0">
-            <div className="flex items-baseline gap-3">
-              <span className="font-display text-xl font-extrabold uppercase tracking-wide text-amber-300">
-                {currentLine.speaker}
-              </span>
-              <span className="text-xs font-mono-num uppercase tracking-wider text-cyan-300/90">
-                {currentLine.role}
-              </span>
+      <div className="bg-[#0b0714]/96 border-t-2 border-cyan-400/50 px-3.5 sm:px-6 py-3.5 sm:py-4 pointer-events-auto">
+        <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5">
+          <div className="flex items-start gap-3 flex-1 min-w-0">
+            <div className="shrink-0 scale-75 sm:scale-100 origin-top-left -mr-4 sm:mr-0">
+              <CharacterPortrait portrait={currentLine.portrait} />
             </div>
-            <p className="mt-1 text-base md:text-lg text-white leading-relaxed font-medium">
-              “{currentLine.text}”
-            </p>
+
+            <div className="flex-1 min-w-0">
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                <span className="font-display text-lg sm:text-xl font-extrabold uppercase tracking-wide text-amber-300">
+                  {currentLine.speaker}
+                </span>
+                <span className="text-[10px] sm:text-xs font-mono-num uppercase tracking-wider text-cyan-300/90">
+                  {currentLine.role}
+                </span>
+              </div>
+              <p className="mt-1 text-sm sm:text-base md:text-lg text-white leading-relaxed font-medium">
+                “{currentLine.text}”
+              </p>
+            </div>
           </div>
 
-          <div className="flex flex-col items-end gap-2 shrink-0">
+          <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
             <span className="text-[11px] font-mono-num text-slate-400">
               {lineIdx + 1} / {scene.lines.length}
             </span>
@@ -264,9 +268,9 @@ export const CutsceneOverlay: React.FC<CutsceneOverlayProps> = ({ scene, onFinis
               type="button"
               data-testid="cutscene-next-btn"
               onClick={advance}
-              className="px-5 py-2.5 rounded-md bg-gradient-to-r from-[#ff2a85] to-[#fb923c] hover:brightness-110 text-white font-display text-lg font-extrabold uppercase tracking-wider shadow-[0_4px_16px_rgba(255,42,133,0.4)] cursor-pointer whitespace-nowrap"
+              className="px-5 py-2.5 rounded-md bg-gradient-to-r from-[#ff2a85] to-[#fb923c] hover:brightness-110 text-white font-display text-base sm:text-lg font-extrabold uppercase tracking-wider shadow-[0_4px_16px_rgba(255,42,133,0.4)] cursor-pointer whitespace-nowrap"
             >
-              {isLastLine ? 'Play Scene →' : 'Continue [Enter]'}
+              {isLastLine ? 'Play Scene →' : 'Continue →'}
             </button>
           </div>
         </div>

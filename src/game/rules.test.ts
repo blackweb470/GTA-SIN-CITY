@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeRoadPath,
+  DISTRICT_BARRIERS,
   getBuildingAABBs,
   getDistrictAt,
   JOSEPH_LINE_MISSIONS,
   PLAYER_SPAWN,
   POLICE_STORY_MISSIONS,
   resolveWorldCollision,
+  ROAD_X_LINES,
+  ROAD_Z_LINES,
 } from './cityData';
+import { buildNpcConversation, resolvePostDialogueTransition } from './npcDialogue';
 import {
   applyCarUpgrade,
   applyChurchService,
@@ -53,19 +58,32 @@ test('player spawn sits on open boulevard in Ocean Strip with zero building coll
   assert.equal(res.hitLockedGate, false);
 });
 
-test('locked districts block crossing until unlocked by 4-level police story progression', () => {
+test('all city blocks are 100% open with zero barriers and road GPS routes strictly along city roads', () => {
   const boxes = getBuildingAABBs();
-  const blocked = resolveWorldCollision(-24, -22, 0.8, ['ocean_strip'], boxes);
-  assert.equal(blocked.hitLockedGate, true);
-  assert.ok(blocked.z >= -16.5);
+  assert.equal(DISTRICT_BARRIERS.length, 0);
 
   const p0 = createDefaultProgress('police_story');
-  const m1 = applyMissionCompletion(p0, 'l1_market_sweep');
-  assert.equal(m1.unlockedDistrict, 'downtown_harbor');
-  assert.equal(m1.unlockedWeapon, 'smg');
+  assert.deepEqual(p0.unlockedDistricts, ['ocean_strip', 'downtown_harbor', 'mesa_strip']);
 
-  const allowed = resolveWorldCollision(-24, -22, 0.8, m1.progress.unlockedDistricts, boxes);
-  assert.equal(allowed.hitLockedGate, false);
+  // Crossing into Downtown Harbor & Mesa Strip succeeds immediately with zero locked gate hits
+  const harbor = resolveWorldCollision(-24, -22, 0.8, p0.unlockedDistricts, boxes);
+  assert.equal(harbor.hitLockedGate, false);
+  assert.equal(harbor.z, -22);
+  const mesa = resolveWorldCollision(72, -48, 0.8, p0.unlockedDistricts, boxes);
+  assert.equal(mesa.hitLockedGate, false);
+
+  // Road GPS pathfinder routes along ROAD_X_LINES / ROAD_Z_LINES between distant landmarks
+  const path = computeRoadPath(-7.5, 24, 72, -52);
+  assert.ok(path.length >= 3, 'Expected multi-segment road path');
+  assert.deepEqual(path[0], { x: -7.5, z: 24 });
+  assert.deepEqual(path[path.length - 1], { x: 72, z: -52 });
+  // Every intermediate corner lies directly on an official road centerline
+  for (let i = 1; i < path.length - 1; i++) {
+    const pt = path[i];
+    const onRoadX = ROAD_X_LINES.some((rx) => Math.abs(pt.x - rx) < 0.01);
+    const onRoadZ = ROAD_Z_LINES.some((rz) => Math.abs(pt.z - rz) < 0.01);
+    assert.ok(onRoadX || onRoadZ, `Intermediate GPS node (${pt.x}, ${pt.z}) must lie on a road line`);
+  }
 });
 
 test('4-level police story enforces strict sequential order and storyline purity', () => {
@@ -217,3 +235,187 @@ test('car customization boosts speed and armor absorbs incoming damage', () => {
   const fatal = applyDamageToPlayer(10, 0, 25);
   assert.equal(fatal.defeated, true);
 });
+
+test('press-to-speak NPC conversations explain why the player is at each location and adapt to play mode', () => {
+  // Police Story inside First Sin National Bank
+  const bankPolice = buildNpcConversation({
+    npcId: 'bank_guard',
+    npcLabel: 'Armed Security Guard',
+    npcRole: 'interior_npc',
+    interiorKind: 'bank',
+    playMode: 'police_story',
+    activeMission: null,
+  });
+  assert.equal(bankPolice.locationName, 'First Sin National Bank');
+  assert.ok(bankPolice.placeContext.includes('Officer Mateo'));
+  assert.ok(bankPolice.options.some((o) => o.action === 'bank_action'));
+
+  // Joseph Line inside First Sin National Bank
+  const bankJoseph = buildNpcConversation({
+    npcId: 'bank_teller_1',
+    npcLabel: 'Head Teller',
+    npcRole: 'interior_npc',
+    interiorKind: 'bank',
+    playMode: 'joseph_line',
+    activeMission: null,
+  });
+  assert.ok(bankJoseph.placeContext.includes('Joseph Line'));
+
+  // Level 1 Market Informant offers direct ledger progression inside Sin City Public Market
+  const marketL1 = buildNpcConversation({
+    npcId: 'mkt_informant',
+    npcLabel: 'Market Informant',
+    npcRole: 'interior_npc',
+    interiorKind: 'market',
+    playMode: 'police_story',
+    activeMission: {
+      missionId: 'l1_market_sweep',
+      line: 'police_story',
+      levelNumber: 1,
+      title: 'Level 1: Market Undercover',
+      objectiveText: 'Walk into Sin City Public Market',
+      travelRule: 'foot_required',
+      progress: 0,
+      target: 4,
+      stage: 0,
+    },
+  });
+  assert.ok(marketL1.options.some((o) => o.action === 'advance_l1_market'));
+
+  // Outdoor mission giver explains why we meet them
+  const rico = buildNpcConversation({
+    npcId: 'npc_lm_mission_rico',
+    npcLabel: 'Rico Delgado',
+    npcRole: 'mission_giver',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: null,
+    missionId: 'l1_market_sweep',
+  });
+  assert.equal(rico.speakerName, 'Rico Delgado');
+  assert.ok(rico.placeContext.includes('Level 1'));
+  assert.ok(rico.options.some((o) => o.action === 'launch_mission'));
+
+  // Street local shares helpful tips
+  const local = buildNpcConversation({
+    npcId: 'civ_0',
+    npcLabel: 'Camila',
+    npcRole: 'civilian',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: null,
+  });
+  assert.equal(local.speakerName, 'Camila');
+  assert.ok(local.options.length >= 3);
+});
+
+test('speaking with a GPS mission contact automatically redirects to the next phase instead of looping back', () => {
+  // 1. Speaking to Rico (Level 1 Start) when Level 1 is not active -> activates l1_market_sweep on dialogue close
+  const ricoTransition = resolvePostDialogueTransition({
+    npcRole: 'mission_giver',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: null,
+    completedMissions: [],
+    missionId: 'l1_market_sweep',
+  });
+  assert.equal(ricoTransition.kind, 'activate_mission');
+  if (ricoTransition.kind === 'activate_mission') {
+    assert.equal(ricoTransition.missionId, 'l1_market_sweep');
+    assert.ok(ricoTransition.nextPhaseHint.includes('Market'));
+  }
+
+  // 2. Speaking to Rico again while Level 1 is ALREADY active -> no duplicate restart, dialogue points onward
+  const activeL1 = {
+    missionId: 'l1_market_sweep',
+    line: 'police_story' as const,
+    levelNumber: 1,
+    title: 'Level 1: Market Undercover',
+    objectiveText: 'Walk into Sin City Public Market',
+    travelRule: 'foot_required' as const,
+    progress: 0,
+    target: 4,
+    stage: 0,
+  };
+  const ricoAlreadyActive = resolvePostDialogueTransition({
+    npcRole: 'mission_giver',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: activeL1,
+    completedMissions: [],
+    missionId: 'l1_market_sweep',
+  });
+  assert.equal(ricoAlreadyActive.kind, 'none');
+
+  const ricoActiveDialog = buildNpcConversation({
+    npcId: 'npc_lm_mission_rico',
+    npcLabel: 'Rico Delgado',
+    npcRole: 'mission_giver',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: activeL1,
+    completedMissions: [],
+    missionId: 'l1_market_sweep',
+  });
+  assert.equal(
+    ricoActiveDialog.options.some((o) => o.action === 'launch_mission'),
+    false,
+    'Active contact should not offer to restart the same mission'
+  );
+
+  // 3. Speaking to Rico's contact inside Sin City Public Market during Level 1 Stage 0 -> auto-advances to Stage 1
+  const marketTransition = resolvePostDialogueTransition({
+    npcRole: 'interior_npc',
+    interiorKind: 'market',
+    playMode: 'police_story',
+    activeMission: activeL1,
+    completedMissions: [],
+  });
+  assert.equal(marketTransition.kind, 'advance_l1_market');
+
+  // 4. Once Stage 1 is active, talking in the market does NOT loop or double-advance
+  const marketStage1Transition = resolvePostDialogueTransition({
+    npcRole: 'interior_npc',
+    interiorKind: 'market',
+    playMode: 'police_story',
+    activeMission: { ...activeL1, stage: 1, progress: 1 },
+    completedMissions: [],
+  });
+  assert.equal(marketStage1Transition.kind, 'none');
+
+  // 5. Elena (Level 2) stays locked until Level 1 is completed, then auto-activates on speak
+  assert.equal(
+    resolvePostDialogueTransition({
+      npcRole: 'mission_giver',
+      interiorKind: null,
+      playMode: 'police_story',
+      activeMission: null,
+      completedMissions: [],
+      missionId: 'l2_undercover_drop',
+    }).kind,
+    'none'
+  );
+  const elenaUnlocked = resolvePostDialogueTransition({
+    npcRole: 'mission_giver',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: null,
+    completedMissions: ['l1_market_sweep'],
+    missionId: 'l2_undercover_drop',
+  });
+  assert.equal(elenaUnlocked.kind, 'activate_mission');
+
+  // 6. Speaking to Rico AFTER Level 1 is completed directs player onward to Level 2
+  const ricoDoneDialog = buildNpcConversation({
+    npcId: 'npc_lm_mission_rico',
+    npcLabel: 'Rico Delgado',
+    npcRole: 'mission_giver',
+    interiorKind: null,
+    playMode: 'police_story',
+    activeMission: null,
+    completedMissions: ['l1_market_sweep'],
+    missionId: 'l1_market_sweep',
+  });
+  assert.ok(ricoDoneDialog.greeting.includes('Level 2'));
+});
+

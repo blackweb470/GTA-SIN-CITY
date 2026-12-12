@@ -222,6 +222,8 @@ export function createDefaultCustomization(): CarCustomization {
   };
 }
 
+export const ALL_DISTRICTS: DistrictId[] = ['ocean_strip', 'downtown_harbor', 'mesa_strip'];
+
 export function createDefaultProgress(
   playMode: PlayMode = 'police_story',
   profileId = DEFAULT_PROFILE_ID,
@@ -233,7 +235,7 @@ export function createDefaultProgress(
     lastSavedAt: Date.now(),
     playMode,
     cash: 550,
-    unlockedDistricts: ['ocean_strip'],
+    unlockedDistricts: [...ALL_DISTRICTS],
     unlockedWeapons: ['fists', 'pistol'],
     completedMissions: [],
     seenScenes: [],
@@ -615,10 +617,7 @@ function hydrateProgress(
     lastSavedAt: typeof raw.lastSavedAt === 'number' ? raw.lastSavedAt : def.lastSavedAt,
     playMode: raw.playMode === 'joseph_line' ? 'joseph_line' : 'police_story',
     cash: typeof raw.cash === 'number' ? raw.cash : def.cash,
-    unlockedDistricts:
-      Array.isArray(raw.unlockedDistricts) && raw.unlockedDistricts.length > 0
-        ? (raw.unlockedDistricts as DistrictId[])
-        : def.unlockedDistricts,
+    unlockedDistricts: [...ALL_DISTRICTS],
     unlockedWeapons:
       Array.isArray(raw.unlockedWeapons) && raw.unlockedWeapons.length > 0
         ? (raw.unlockedWeapons as WeaponId[])

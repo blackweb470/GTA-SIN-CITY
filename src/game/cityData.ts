@@ -1,4 +1,4 @@
-import type { BarrierDef, BuildingDef, DistrictId, LandmarkDef, MissionDef } from './types';
+import type { BarrierDef, BuildingDef, DistrictId, LandmarkDef, MissionDef, RoadPoint } from './types';
 
 export const WORLD_HALF_SIZE = 120; // Playable city spans -120..+120 on X and Z (240m x 240m)
 
@@ -19,54 +19,8 @@ export const ROAD_X_LINES = [-72, -24, 24, 72];
 export const ROAD_Z_LINES = [-72, -24, 24, 72];
 export const ROAD_WIDTH = 14;
 
-// Unlockable district barriers placed across the road crossings at z = -18 and x = 24
-export const DISTRICT_BARRIERS: BarrierDef[] = [
-  {
-    id: 'gate_harbor_west',
-    unlocksDistrict: 'downtown_harbor',
-    x: -72,
-    z: -18,
-    w: 16,
-    d: 3,
-    label: 'Complete Level 1 to open Downtown Harbor',
-  },
-  {
-    id: 'gate_harbor_mid',
-    unlocksDistrict: 'downtown_harbor',
-    x: -24,
-    z: -18,
-    w: 16,
-    d: 3,
-    label: 'Complete Level 1 to open Downtown Harbor',
-  },
-  {
-    id: 'gate_mesa_north',
-    unlocksDistrict: 'mesa_strip',
-    x: 72,
-    z: -18,
-    w: 16,
-    d: 3,
-    label: 'Complete Level 2 to open Mesa Strip',
-  },
-  {
-    id: 'gate_mesa_mid',
-    unlocksDistrict: 'mesa_strip',
-    x: 24,
-    z: -18,
-    w: 16,
-    d: 3,
-    label: 'Complete Level 2 to open Mesa Strip',
-  },
-  {
-    id: 'gate_mesa_bridge',
-    unlocksDistrict: 'mesa_strip',
-    x: 24,
-    z: -72,
-    w: 3,
-    d: 16,
-    label: 'Complete Level 2 to open Mesa Strip',
-  },
-];
+// Full open-world freedom: all city blocks and avenues are open to explore from the start!
+export const DISTRICT_BARRIERS: BarrierDef[] = [];
 
 // Every road (-72, -24, 24, 72) is completely clear (>= 14m wide)
 export const CITY_BUILDINGS: BuildingDef[] = [
@@ -779,46 +733,24 @@ export function getLockedBarrierAABBs(unlockedDistricts: DistrictId[]): AABB[] {
 }
 
 export function isPointInLockedDistrict(
-  x: number,
-  z: number,
-  unlockedDistricts: DistrictId[]
+  _x: number,
+  _z: number,
+  _unlockedDistricts: DistrictId[]
 ): boolean {
-  const district = getDistrictAt(x, z);
-  return !unlockedDistricts.includes(district);
+  return false;
 }
 
 export function resolveWorldCollision(
   x: number,
   z: number,
   radius: number,
-  unlockedDistricts: DistrictId[],
+  _unlockedDistricts: DistrictId[],
   buildingBoxes: AABB[]
 ): { x: number; z: number; hitBuilding: boolean; hitLockedGate: boolean } {
   let nx = Math.max(-WORLD_HALF_SIZE + radius, Math.min(WORLD_HALF_SIZE - radius, x));
   let nz = Math.max(-WORLD_HALF_SIZE + radius, Math.min(WORLD_HALF_SIZE - radius, z));
   let hitBuilding = false;
-  let hitLockedGate = false;
-
-  const hasHarbor = unlockedDistricts.includes('downtown_harbor');
-  const hasMesa = unlockedDistricts.includes('mesa_strip');
-
-  if (!hasHarbor && !hasMesa && nz < -16.5 + radius) {
-    nz = -16.5 + radius;
-    hitLockedGate = true;
-  } else {
-    if (!hasHarbor && nz < -16.5 + radius && nx < 24) {
-      nz = -16.5 + radius;
-      hitLockedGate = true;
-    }
-    if (!hasMesa && nz < -16.5 + radius && nx >= 22.5 - radius) {
-      if (z >= -18) {
-        nz = -16.5 + radius;
-      } else {
-        nx = 22.5 - radius;
-      }
-      hitLockedGate = true;
-    }
-  }
+  const hitLockedGate = false;
 
   for (const box of buildingBoxes) {
     const closestX = Math.max(box.minX, Math.min(nx, box.maxX));
@@ -848,4 +780,174 @@ export function resolveWorldCollision(
   }
 
   return { x: nx, z: nz, hitBuilding, hitLockedGate };
+}
+
+/**
+ * Projects any world coordinate onto the nearest point on the orthogonal Sin City road network.
+ */
+function snapToRoadNetwork(x: number, z: number): {
+  point: RoadPoint;
+  axis: 'x' | 'z';
+  lineVal: number;
+  neighbors: number[]; // intersection indices in the 4x4 grid (row * 4 + col)
+} {
+  let bestDist = Infinity;
+  let bestPt: RoadPoint = { x: ROAD_X_LINES[0], z: ROAD_Z_LINES[0] };
+  let bestAxis: 'x' | 'z' = 'z';
+  let bestLineVal = ROAD_Z_LINES[0];
+  let bestNeighbors: number[] = [0];
+
+  const clampedX = Math.max(ROAD_X_LINES[0], Math.min(ROAD_X_LINES[ROAD_X_LINES.length - 1], x));
+  const clampedZ = Math.max(ROAD_Z_LINES[0], Math.min(ROAD_Z_LINES[ROAD_Z_LINES.length - 1], z));
+
+  // Check horizontal roads (constant z = ROAD_Z_LINES[r])
+  for (let r = 0; r < ROAD_Z_LINES.length; r++) {
+    const rz = ROAD_Z_LINES[r];
+    const d = Math.hypot(x - clampedX, z - rz);
+    if (d < bestDist) {
+      bestDist = d;
+      bestPt = { x: clampedX, z: rz };
+      bestAxis = 'z';
+      bestLineVal = rz;
+      // Adjacent columns along row r
+      let colL = 0;
+      let colR = ROAD_X_LINES.length - 1;
+      for (let c = 0; c < ROAD_X_LINES.length; c++) {
+        if (ROAD_X_LINES[c] <= clampedX) colL = c;
+      }
+      for (let c = ROAD_X_LINES.length - 1; c >= 0; c--) {
+        if (ROAD_X_LINES[c] >= clampedX) colR = c;
+      }
+      bestNeighbors = colL === colR ? [r * 4 + colL] : [r * 4 + colL, r * 4 + colR];
+    }
+  }
+
+  // Check vertical roads (constant x = ROAD_X_LINES[c])
+  for (let c = 0; c < ROAD_X_LINES.length; c++) {
+    const rx = ROAD_X_LINES[c];
+    const d = Math.hypot(x - rx, z - clampedZ);
+    if (d < bestDist) {
+      bestDist = d;
+      bestPt = { x: rx, z: clampedZ };
+      bestAxis = 'x';
+      bestLineVal = rx;
+      let rowT = 0;
+      let rowB = ROAD_Z_LINES.length - 1;
+      for (let r = 0; r < ROAD_Z_LINES.length; r++) {
+        if (ROAD_Z_LINES[r] <= clampedZ) rowT = r;
+      }
+      for (let r = ROAD_Z_LINES.length - 1; r >= 0; r--) {
+        if (ROAD_Z_LINES[r] >= clampedZ) rowB = r;
+      }
+      bestNeighbors = rowT === rowB ? [rowT * 4 + c] : [rowT * 4 + c, rowB * 4 + c];
+    }
+  }
+
+  return { point: bestPt, axis: bestAxis, lineVal: bestLineVal, neighbors: bestNeighbors };
+}
+
+/**
+ * Computes a clean, shortest street-by-street GPS route along Sin City's road grid
+ * so directional arrows stay painted strictly on open roads and never cut through buildings.
+ */
+export function computeRoadPath(
+  startX: number,
+  startZ: number,
+  targetX: number,
+  targetZ: number
+): RoadPoint[] {
+  const directDist = Math.hypot(targetX - startX, targetZ - startZ);
+  if (directDist < 12) {
+    return [
+      { x: startX, z: startZ },
+      { x: targetX, z: targetZ },
+    ];
+  }
+
+  const sSnap = snapToRoadNetwork(startX, startZ);
+  const tSnap = snapToRoadNetwork(targetX, targetZ);
+
+  // Build 18-node graph: 0..15 are the 4x4 road intersections, 16 is sSnap.point, 17 is tSnap.point
+  const nodes: RoadPoint[] = [];
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      nodes.push({ x: ROAD_X_LINES[c], z: ROAD_Z_LINES[r] });
+    }
+  }
+  const START_IDX = 16;
+  const TARGET_IDX = 17;
+  nodes.push(sSnap.point);
+  nodes.push(tSnap.point);
+
+  const adj: { to: number; w: number }[][] = Array.from({ length: 18 }, () => []);
+  const addEdge = (a: number, b: number) => {
+    const w = Math.hypot(nodes[a].x - nodes[b].x, nodes[a].z - nodes[b].z);
+    adj[a].push({ to: b, w });
+    adj[b].push({ to: a, w });
+  };
+
+  // Connect 4x4 orthogonal road grid
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      const idx = r * 4 + c;
+      if (c + 1 < 4) addEdge(idx, r * 4 + (c + 1));
+      if (r + 1 < 4) addEdge(idx, (r + 1) * 4 + c);
+    }
+  }
+
+  // Connect start/target projections to their immediate road segment intersections
+  for (const n of sSnap.neighbors) addEdge(START_IDX, n);
+  for (const n of tSnap.neighbors) addEdge(TARGET_IDX, n);
+
+  // If both projections lie on the exact same straight road centerline, connect directly!
+  if (sSnap.axis === tSnap.axis && sSnap.lineVal === tSnap.lineVal) {
+    addEdge(START_IDX, TARGET_IDX);
+  }
+
+  // Dijkstra shortest path from START_IDX (16) to TARGET_IDX (17)
+  const dist = new Array<number>(18).fill(Infinity);
+  const prev = new Array<number>(18).fill(-1);
+  const visited = new Array<boolean>(18).fill(false);
+  dist[START_IDX] = 0;
+
+  for (let step = 0; step < 18; step++) {
+    let u = -1;
+    let best = Infinity;
+    for (let i = 0; i < 18; i++) {
+      if (!visited[i] && dist[i] < best) {
+        best = dist[i];
+        u = i;
+      }
+    }
+    if (u === -1 || u === TARGET_IDX) break;
+    visited[u] = true;
+    for (const edge of adj[u]) {
+      if (!visited[edge.to] && dist[u] + edge.w < dist[edge.to]) {
+        dist[edge.to] = dist[u] + edge.w;
+        prev[edge.to] = u;
+      }
+    }
+  }
+
+  const rawPath: RoadPoint[] = [];
+  let cur = TARGET_IDX;
+  while (cur !== -1) {
+    rawPath.push(nodes[cur]);
+    cur = prev[cur];
+  }
+  rawPath.reverse();
+
+  // Prepend player pos if off-road & append exact destination if off-road
+  const full: RoadPoint[] = [];
+  const pushClean = (pt: RoadPoint) => {
+    const last = full[full.length - 1];
+    if (!last || Math.hypot(pt.x - last.x, pt.z - last.z) > 1.8) {
+      full.push(pt);
+    }
+  };
+  pushClean({ x: startX, z: startZ });
+  for (const p of rawPath) pushClean(p);
+  pushClean({ x: targetX, z: targetZ });
+
+  return full;
 }

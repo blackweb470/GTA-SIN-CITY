@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SinCityAudio } from '../game/audio';
 import {
   CITY_LANDMARKS,
+  computeRoadPath,
   DISTRICT_LABELS,
   getBuildingAABBs,
   getDistrictAt,
@@ -17,6 +18,13 @@ import {
   UNDERCOVER_HARBOR_ROUTE,
   type AABB,
 } from '../game/cityData';
+import {
+  buildNpcConversation,
+  resolvePostDialogueTransition,
+  type DialogueOption,
+  type NpcConversation,
+  type PostDialogueTransition,
+} from '../game/npcDialogue';
 import {
   applyBankHeistPayout,
   applyCarUpgrade,
@@ -58,6 +66,7 @@ import type {
   EndRunSnapshot,
   GamePhase,
   HudSnapshot,
+  InteriorKind,
   LandmarkDef,
   MinimapBlip,
   NearbyPrompt,
@@ -69,6 +78,7 @@ import type {
   WaypointInfo,
   WeaponId,
 } from '../game/types';
+import { buildBuildingInterior, type InteriorInstance } from './interiorBuilder';
 import {
   animateHumanRig,
   buildCartoonCharacter,
@@ -113,6 +123,8 @@ type NpcRole = 'civilian' | 'enforcer' | 'police' | 'heavy' | 'mission_giver';
 
 interface NpcEntity {
   id: string;
+  label?: string;
+  missionId?: string;
   role: NpcRole;
   rig: CharacterRig;
   x: number;
@@ -154,7 +166,12 @@ interface TracerSlot {
 
 export interface EngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
-  onOverlayChange: (overlay: ActiveOverlay, landmark?: LandmarkDef, scene?: StoryScene) => void;
+  onOverlayChange: (
+    overlay: ActiveOverlay,
+    landmark?: LandmarkDef,
+    scene?: StoryScene,
+    conversation?: NpcConversation
+  ) => void;
   onPhaseChange: (phase: GamePhase, endSnapshot?: EndRunSnapshot) => void;
 }
 
@@ -226,7 +243,9 @@ export class SinCityEngine {
 
   // Player state
   private playerRig: CharacterRig;
-  private gpsArrow3D: THREE.Group;
+  private activeInterior: InteriorInstance | null = null;
+  private savedExteriorPos = { x: PLAYER_SPAWN.x, z: PLAYER_SPAWN.z, yaw: PLAYER_SPAWN.yaw };
+  private exteriorBgColor = new THREE.Color('#e49a80');
   private playerX = PLAYER_SPAWN.x;
   private playerZ = PLAYER_SPAWN.z;
   private playerY = 0;
@@ -247,6 +266,7 @@ export class SinCityEngine {
   private npcs: NpcEntity[] = [];
   private activeMission: ActiveMissionState | null = null;
   private lastFailedMissionId: string | null = null;
+  private pendingDialogueTransition: PostDialogueTransition = { kind: 'none' };
 
   // Fast & Furious Street Race state
   private raceActive = false;
@@ -279,6 +299,14 @@ export class SinCityEngine {
   private pointerClientX = 0;
   private pointerClientY = 0;
   private hasPointerMoved = false;
+  private virtualInput = {
+    moveX: 0,
+    moveZ: 0,
+    throttle: 0,
+    steer: 0,
+    firing: false,
+    handbrake: false,
+  };
   private notificationCounter = 0;
   private notification: HudSnapshot['notification'] = null;
   private notificationTimer = 0;
@@ -358,10 +386,6 @@ export class SinCityEngine {
     // Build initial protagonist rig (Officer Mateo Cruz or Joseph depending on mode)
     this.playerRig = this.createProtagonistRig(this.progress.playMode);
     this.scene.add(this.playerRig.root);
-
-    // Overhead 3D Floating GPS Directional Arrow guiding player cleanly to mission objective
-    this.gpsArrow3D = this.createGpsArrowMesh();
-    this.scene.add(this.gpsArrow3D);
 
     // Large Glowing Race / Convoy Checkpoint Ring
     this.raceRingMesh = new THREE.Mesh(
@@ -476,22 +500,104 @@ export class SinCityEngine {
     this.scene.add(this.playerRig.root);
   }
 
-  private createGpsArrowMesh(): THREE.Group {
-    const g = new THREE.Group();
-    const arrowMat = new THREE.MeshStandardMaterial({
-      color: '#facc15',
-      emissive: '#f59e0b',
-      emissiveIntensity: 0.75,
-      roughness: 0.25,
-    });
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.95, 4), arrowMat);
-    cone.rotation.x = Math.PI * 0.5;
-    cone.position.z = 0.52;
-    const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.16, 0.72), arrowMat);
-    shaft.position.z = -0.15;
-    g.add(cone, shaft);
-    g.visible = false;
-    return g;
+  private setExteriorVisible(visible: boolean): void {
+    this.world.root.visible = visible;
+    for (const v of this.vehicles) {
+      v.rig.root.visible = visible;
+    }
+    for (const ai of this.aiRacers) {
+      ai.rig.root.visible = visible;
+    }
+    for (const n of this.npcs) {
+      n.rig.root.visible = visible;
+      if (n.telegraphLine && !visible) {
+        n.telegraphLine.visible = false;
+      }
+    }
+    if (!visible) {
+      this.raceRingMesh.visible = false;
+    }
+  }
+
+  private exitBuildingSilent(): void {
+    if (!this.activeInterior) return;
+    this.scene.remove(this.activeInterior.root);
+    this.activeInterior.dispose();
+    this.activeInterior = null;
+    this.scene.background = this.exteriorBgColor.clone();
+    this.scene.fog = new THREE.FogExp2('#e49a80', 0.0038);
+    this.setExteriorVisible(true);
+    this.playerX = this.savedExteriorPos.x;
+    this.playerZ = this.savedExteriorPos.z;
+    this.playerYaw = this.savedExteriorPos.yaw;
+    this.playerY = 0;
+    this.playerVy = 0;
+    this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
+    this.playerRig.root.rotation.y = this.playerYaw;
+  }
+
+  public enterBuilding(kind: InteriorKind, landmark?: LandmarkDef): void {
+    if (this.phase !== 'playing') return;
+    if (this.activeInterior) {
+      this.exitBuildingSilent();
+    }
+    if (this.drivenVehicle) {
+      this.exitVehicleImmediate();
+    }
+    const lm = landmark ?? CITY_LANDMARKS.find((l) => l.kind === kind);
+    this.savedExteriorPos = {
+      x: lm ? lm.x : this.playerX,
+      z: lm ? lm.z : this.playerZ,
+      yaw: this.playerYaw,
+    };
+
+    const interior = buildBuildingInterior(kind, this.textures.contactShadowMap);
+    this.activeInterior = interior;
+    this.scene.add(interior.root);
+    this.setExteriorVisible(false);
+    this.scene.background = new THREE.Color(interior.bgColorHex);
+    this.scene.fog = null;
+
+    this.playerX = interior.spawnPoint.x;
+    this.playerZ = interior.spawnPoint.z;
+    this.playerYaw = interior.spawnPoint.yaw;
+    this.playerY = 0;
+    this.playerVy = 0;
+    this.playerRig.root.visible = true;
+    this.playerRig.root.position.set(this.playerX, 0, this.playerZ);
+    this.playerRig.root.rotation.y = this.playerYaw;
+
+    this.camPosCurrent.set(this.playerX * 0.48, 8.6, Math.max(7.6, this.playerZ + 10.4));
+    this.camLookCurrent.set(this.playerX * 0.65, 1.35, this.playerZ - 2.2);
+    this.camera.position.copy(this.camPosCurrent);
+    this.camera.lookAt(this.camLookCurrent);
+
+    this.keys.clear();
+    this.mouseDown = false;
+    this.audio.stopEngine();
+    this.pushNotification(
+      `Entered ${interior.name} (${interior.npcs.length} NPCs inside) — walk to the station or Exit Door [E]!`,
+      'cyan'
+    );
+    this.updateGpsVisuals();
+    this.emitHud();
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  public exitBuilding(): void {
+    if (!this.activeInterior) return;
+    const prevName = this.activeInterior.name;
+    this.exitBuildingSilent();
+    this.camPosCurrent.set(this.playerX, 7.6, this.playerZ + 10.6);
+    this.camLookCurrent.set(this.playerX, 1.45, this.playerZ - 1.8);
+    this.camera.position.copy(this.camPosCurrent);
+    this.camera.lookAt(this.camLookCurrent);
+    this.keys.clear();
+    this.mouseDown = false;
+    this.pushNotification(`Left ${prevName} — back on Sin City streets.`, 'emerald');
+    this.updateGpsVisuals();
+    this.emitHud();
+    this.renderer.render(this.scene, this.camera);
   }
 
   private spawnInitialVehicles(): void {
@@ -524,16 +630,17 @@ export class SinCityEngine {
   private spawnInitialNpcs(): void {
     const giverConfigs: {
       lmId: string;
+      label: string;
       shirt: string;
       pants: string;
       hat: 'panama' | 'none';
       color: string;
       isFemale: boolean;
     }[] = [
-      { lmId: 'lm_mission_rico', shirt: '#facc15', pants: '#1e293b', hat: 'none', color: '#facc15', isFemale: false },
-      { lmId: 'lm_mission_elena', shirt: '#fb923c', pants: '#0f172a', hat: 'none', color: '#fb923c', isFemale: true },
-      { lmId: 'lm_mission_race', shirt: '#06b6d4', pants: '#18181b', hat: 'none', color: '#22d3ee', isFemale: false },
-      { lmId: 'lm_mission_salieri', shirt: '#a855f7', pants: '#f8fafc', hat: 'panama', color: '#a855f7', isFemale: false },
+      { lmId: 'lm_mission_rico', label: 'Rico Delgado', shirt: '#facc15', pants: '#1e293b', hat: 'none', color: '#facc15', isFemale: false },
+      { lmId: 'lm_mission_elena', label: 'Elena Vance', shirt: '#fb923c', pants: '#0f172a', hat: 'none', color: '#fb923c', isFemale: true },
+      { lmId: 'lm_mission_race', label: 'Vega "Nitro" Cruz', shirt: '#06b6d4', pants: '#18181b', hat: 'none', color: '#22d3ee', isFemale: false },
+      { lmId: 'lm_mission_salieri', label: 'Salieri’s Envoy', shirt: '#a855f7', pants: '#f8fafc', hat: 'panama', color: '#a855f7', isFemale: false },
     ];
     for (const cfg of giverConfigs) {
       const lm = CITY_LANDMARKS.find((l) => l.id === cfg.lmId);
@@ -566,6 +673,8 @@ export class SinCityEngine {
       this.scene.add(rig.root);
       this.npcs.push({
         id: `npc_${lm.id}`,
+        label: cfg.label,
+        missionId: lm.missionId,
         role: 'mission_giver',
         rig,
         x: lm.x,
@@ -585,6 +694,7 @@ export class SinCityEngine {
       });
     }
 
+    const civNames = ['Camila', 'Marcus', 'Sofia', 'Devon', 'Tanya', 'Carlos', 'Maya', 'Andre', 'Lina'];
     const civSpots: [number, number, string, string][] = [
       [-16, 16, '#f472b6', '#334155'],
       [16, 18, '#34d399', '#1e293b'],
@@ -612,6 +722,7 @@ export class SinCityEngine {
       this.scene.add(rig.root);
       this.npcs.push({
         id: `civ_${i}`,
+        label: civNames[i % civNames.length],
         role: 'civilian',
         rig,
         x,
@@ -757,6 +868,7 @@ export class SinCityEngine {
   }
 
   private applyLoadedProfileToWorld(): void {
+    this.exitBuildingSilent();
     this.clearActiveRace();
     this.clearMissionNpcs();
     this.activeMission = null;
@@ -974,6 +1086,7 @@ export class SinCityEngine {
   }
 
   public returnToTitle(): void {
+    this.exitBuildingSilent();
     this.clearActiveRace();
     this.persist();
     this.phase = 'title';
@@ -987,6 +1100,7 @@ export class SinCityEngine {
   }
 
   public respawnAtHospital(): void {
+    this.exitBuildingSilent();
     this.clearActiveRace();
     this.hp = 100;
     this.armor = 25;
@@ -1024,10 +1138,28 @@ export class SinCityEngine {
   }
 
   public closeOverlay(): void {
+    const wasDialogue = this.overlay === 'dialogue';
+    const transition = wasDialogue ? this.pendingDialogueTransition : { kind: 'none' as const };
+    this.pendingDialogueTransition = { kind: 'none' };
+
     this.overlay = 'none';
     this.keys.clear();
     this.mouseDown = false;
     this.callbacks.onOverlayChange('none');
+
+    if (transition.kind === 'activate_mission') {
+      this.acceptMission(transition.missionId);
+      this.pushNotification(`GPS Redirected -> ${transition.nextPhaseHint}`, 'gold');
+      this.updateGpsVisuals();
+      this.emitHud();
+      return;
+    }
+    if (transition.kind === 'advance_l1_market') {
+      this.advanceLevel1MarketStage();
+      return;
+    }
+
+    this.updateGpsVisuals();
     this.emitHud();
   }
 
@@ -1083,10 +1215,273 @@ export class SinCityEngine {
     this.emitHud();
   }
 
+  public setVirtualInput(
+    patch: Partial<{
+      moveX: number;
+      moveZ: number;
+      throttle: number;
+      steer: number;
+      firing: boolean;
+      handbrake: boolean;
+    }>
+  ): void {
+    this.virtualInput = { ...this.virtualInput, ...patch };
+    if (patch.firing) {
+      this.firePlayerWeapon();
+    }
+  }
+
+  public triggerJump(): void {
+    if (this.phase !== 'playing' || this.overlay !== 'none' || this.drivenVehicle) return;
+    if (this.playerY <= 0.001) {
+      this.playerVy = 8.4;
+      this.squashY = 1.22;
+    }
+  }
+
+  private resetVirtualInput(): void {
+    this.virtualInput = {
+      moveX: 0,
+      moveZ: 0,
+      throttle: 0,
+      steer: 0,
+      firing: false,
+      handbrake: false,
+    };
+  }
+
+  private findNearestTalkablePerson(maxRadius = 5.2): {
+    id: string;
+    label: string;
+    npcRole: 'civilian' | 'mission_giver' | 'interior_npc';
+    x: number;
+    z: number;
+    missionId?: string;
+    dist: number;
+  } | null {
+    if (this.drivenVehicle) return null;
+
+    if (this.activeInterior) {
+      let best: {
+        id: string;
+        label: string;
+        npcRole: 'interior_npc';
+        x: number;
+        z: number;
+        dist: number;
+      } | null = null;
+      for (const npc of this.activeInterior.npcs) {
+        const d = Math.hypot(npc.x - this.playerX, npc.z - this.playerZ);
+        if (d <= maxRadius && (!best || d < best.dist)) {
+          best = {
+            id: npc.id,
+            label: npc.label,
+            npcRole: 'interior_npc',
+            x: npc.x,
+            z: npc.z,
+            dist: d,
+          };
+        }
+      }
+      return best;
+    }
+
+    let best: {
+      id: string;
+      label: string;
+      npcRole: 'civilian' | 'mission_giver';
+      x: number;
+      z: number;
+      missionId?: string;
+      dist: number;
+    } | null = null;
+    for (const npc of this.npcs) {
+      if (npc.koTimer > 0) continue;
+      if (npc.role !== 'civilian' && npc.role !== 'mission_giver') continue;
+      const d = Math.hypot(npc.x - this.playerX, npc.z - this.playerZ);
+      if (d <= maxRadius && (!best || d < best.dist)) {
+        best = {
+          id: npc.id,
+          label: npc.label ?? 'Sin City Local',
+          npcRole: npc.role,
+          x: npc.x,
+          z: npc.z,
+          missionId: npc.missionId,
+          dist: d,
+        };
+      }
+    }
+    return best;
+  }
+
+  public talkToNearbyPerson(forceAnyInInterior = false): void {
+    if (this.phase !== 'playing' || this.overlay !== 'none') return;
+    let target = this.findNearestTalkablePerson(forceAnyInInterior ? 30 : 5.4);
+    if (!target && this.activeInterior && forceAnyInInterior && this.activeInterior.npcs.length > 0) {
+      const first = this.activeInterior.npcs[0];
+      target = {
+        id: first.id,
+        label: first.label,
+        npcRole: 'interior_npc',
+        x: first.x,
+        z: first.z,
+        dist: 0,
+      };
+    }
+    if (!target) {
+      this.pushNotification('Walk closer to someone first, then press T or tap TALK to speak with them.', 'cyan');
+      this.emitHud();
+      return;
+    }
+
+    const conversation = buildNpcConversation({
+      npcId: target.id,
+      npcLabel: target.label,
+      npcRole: target.npcRole,
+      interiorKind: this.activeInterior?.kind ?? null,
+      playMode: this.progress.playMode,
+      activeMission: this.activeMission,
+      completedMissions: this.progress.completedMissions,
+      missionId: target.missionId,
+    });
+
+    this.pendingDialogueTransition = resolvePostDialogueTransition({
+      npcRole: target.npcRole,
+      interiorKind: this.activeInterior?.kind ?? null,
+      playMode: this.progress.playMode,
+      activeMission: this.activeMission,
+      completedMissions: this.progress.completedMissions,
+      missionId: target.missionId,
+    });
+
+    this.overlay = 'dialogue';
+    this.keys.clear();
+    this.mouseDown = false;
+    this.resetVirtualInput();
+    this.audio.stopEngine();
+    this.callbacks.onOverlayChange('dialogue', undefined, undefined, conversation);
+    this.emitHud();
+  }
+
+  public handleDialogueAction(option: DialogueOption): void {
+    if (!option.action || option.action === 'close') {
+      // Closing dialogue naturally executes any pending post-dialogue progression
+      this.closeOverlay();
+      return;
+    }
+
+    // Explicit non-close actions handle progression directly, so clear pending auto-transition
+    this.pendingDialogueTransition = { kind: 'none' };
+
+    if (option.action === 'open_hospital') {
+      this.openLandmarkOverlay('hospital');
+    } else if (option.action === 'open_church') {
+      this.openLandmarkOverlay('church');
+    } else if (option.action === 'attend_church_now') {
+      this.closeOverlay();
+      this.attendChurchService();
+    } else if (option.action === 'open_market') {
+      this.openLandmarkOverlay('market');
+    } else if (option.action === 'open_school') {
+      this.openLandmarkOverlay('school');
+    } else if (option.action === 'open_garage') {
+      this.openGarageOverlay();
+    } else if (option.action === 'open_dispatch') {
+      this.openStoryJournal();
+    } else if (option.action === 'advance_l1_market') {
+      this.closeOverlay();
+      this.advanceLevel1MarketStage();
+    } else if (option.action === 'bank_action') {
+      this.closeOverlay();
+      if (this.progress.playMode === 'police_story') {
+        this.progress = {
+          ...this.progress,
+          cash: this.progress.cash + 50,
+          bestCash: Math.max(this.progress.bestCash, this.progress.cash + 50),
+        };
+        this.persist();
+        this.audio.playCash();
+        this.spawnBurst(this.playerX, 1.5, this.playerZ, 16, '#38bdf8', 4.5);
+        this.pushNotification('Sin PD Vault Security Check complete! (+$50 patrol bonus)', 'cyan');
+        this.emitHud();
+      } else {
+        this.startBankHeist();
+      }
+    } else if (option.action === 'launch_mission' && option.missionId) {
+      const mId = option.missionId;
+      const mission = MISSIONS.find((m) => m.id === mId);
+      this.closeOverlay();
+      if (!mission) return;
+      if (mission.line === 'police_story') {
+        const seqCheck = checkPoliceLevelUnlocked(this.progress.completedMissions, mission.id);
+        if (!seqCheck.unlocked) {
+          this.pushNotification(seqCheck.reason!, 'crimson');
+          this.emitHud();
+          return;
+        }
+      } else {
+        const modeCheck = checkActivityAllowedInMode(this.progress.playMode, 'joseph_mission');
+        if (!modeCheck.allowed) {
+          this.pushNotification(modeCheck.reason!, 'crimson');
+          this.emitHud();
+          return;
+        }
+      }
+      // Player already just spoke directly with the mission contact: activate immediately so GPS redirects now
+      this.acceptMission(mId);
+    }
+  }
+
   public triggerInteract(): void {
     if (this.phase !== 'playing' || this.overlay !== 'none') return;
     const prompt = this.computeNearbyPrompt();
     if (!prompt) return;
+
+    if (prompt.kind === 'talk_npc') {
+      this.talkToNearbyPerson();
+      return;
+    }
+
+    if (this.activeInterior) {
+      if (prompt.kind === 'interior_exit') {
+        this.exitBuilding();
+        return;
+      }
+      if (prompt.kind === 'interior_station') {
+        const kind = this.activeInterior.kind;
+        if (kind === 'hospital') {
+          this.openLandmarkOverlay('hospital');
+        } else if (kind === 'school') {
+          this.openLandmarkOverlay('school');
+        } else if (kind === 'church') {
+          this.openLandmarkOverlay('church');
+        } else if (kind === 'precinct') {
+          this.openStoryJournal();
+        } else if (kind === 'market') {
+          if (this.activeMission?.missionId === 'l1_market_sweep' && this.activeMission.stage === 0) {
+            this.advanceLevel1MarketStage();
+          } else {
+            this.openLandmarkOverlay('market');
+          }
+        } else if (kind === 'bank') {
+          if (this.progress.playMode === 'police_story') {
+            this.progress = {
+              ...this.progress,
+              cash: this.progress.cash + 50,
+              bestCash: Math.max(this.progress.bestCash, this.progress.cash + 50),
+            };
+            this.persist();
+            this.audio.playCash();
+            this.spawnBurst(this.playerX, 1.5, this.playerZ, 16, '#38bdf8', 4.5);
+            this.pushNotification('Sin PD Vault Security Check complete! (+$50 patrol bonus)', 'cyan');
+            this.emitHud();
+          } else {
+            this.startBankHeist();
+          }
+        }
+      }
+      return;
+    }
 
     if (prompt.kind === 'vehicle') {
       this.toggleVehicle();
@@ -1096,14 +1491,8 @@ export class SinCityEngine {
     const lm = CITY_LANDMARKS.find((l) => l.id === prompt.id);
     if (!lm) return;
 
-    if (lm.kind === 'hospital') {
-      this.openLandmarkOverlay('hospital');
-    } else if (lm.kind === 'school') {
-      this.openLandmarkOverlay('school');
-    } else if (lm.kind === 'garage') {
+    if (lm.kind === 'garage') {
       this.openLandmarkOverlay('garage');
-    } else if (lm.kind === 'precinct') {
-      this.openStoryJournal();
     } else if (lm.kind === 'church') {
       const req = checkTravelRequirement('foot_required', Boolean(this.drivenVehicle));
       if (!req.allowed) {
@@ -1111,7 +1500,7 @@ export class SinCityEngine {
         this.emitHud();
         return;
       }
-      this.openLandmarkOverlay('church');
+      this.enterBuilding('church', lm);
     } else if (lm.kind === 'market') {
       const req = checkTravelRequirement('foot_required', Boolean(this.drivenVehicle));
       if (!req.allowed) {
@@ -1119,16 +1508,16 @@ export class SinCityEngine {
         this.emitHud();
         return;
       }
-      // If Level 1 Stage 0 is active (on-foot market informant meet), advance immediately!
-      if (this.activeMission?.missionId === 'l1_market_sweep' && this.activeMission.stage === 0) {
-        this.advanceLevel1MarketStage();
-      } else {
-        this.openLandmarkOverlay('market');
-      }
-    } else if (lm.kind === 'bank') {
-      this.startBankHeist();
+      this.enterBuilding('market', lm);
+    } else if (
+      lm.kind === 'bank' ||
+      lm.kind === 'hospital' ||
+      lm.kind === 'school' ||
+      lm.kind === 'precinct'
+    ) {
+      this.enterBuilding(lm.kind, lm);
     } else if (lm.kind === 'mission_giver' && lm.missionId) {
-      this.launchMissionWithIntro(lm.missionId, lm.x, lm.z);
+      this.talkToNearbyPerson();
     }
   }
 
@@ -1222,7 +1611,7 @@ export class SinCityEngine {
   }
 
   public toggleVehicle(): void {
-    if (this.phase !== 'playing' || this.overlay !== 'none') return;
+    if (this.phase !== 'playing' || this.overlay !== 'none' || this.activeInterior) return;
     if (this.drivenVehicle) {
       const v = this.drivenVehicle;
       v.speed = 0;
@@ -1426,13 +1815,16 @@ export class SinCityEngine {
       };
     }
 
+    this.persist();
     this.audio.playMissionFanfare();
-    this.pushNotification(`Mission Active: ${mission.title}`, 'gold');
+    this.pushNotification(`Mission Active: ${mission.title} — follow the GPS arrows!`, 'gold');
+    this.updateGpsVisuals();
     this.emitHud();
   }
 
   private advanceLevel1MarketStage(): void {
     if (!this.activeMission || this.activeMission.missionId !== 'l1_market_sweep') return;
+    if (this.activeMission.stage >= 1) return;
     this.activeMission.stage = 1;
     this.activeMission.progress = 1;
     this.activeMission.travelRule = 'choice';
@@ -1442,11 +1834,16 @@ export class SinCityEngine {
     this.spawnHostile('enforcer', 0, 72, 'l1_market_sweep');
     this.audio.playCash();
     this.spawnBurst(this.playerX, 1.5, this.playerZ, 20, '#34d399', 5);
-    this.pushNotification('Market intel collected! Now take down the 3 cartel dealers on Ocean Blvd!', 'gold');
+    this.pushNotification(
+      'Ledger secured! GPS redirected -> Exit Market to eliminate 3 Cartel Dealers on Ocean Blvd!',
+      'gold'
+    );
+    this.updateGpsVisuals();
     this.emitHud();
   }
 
   private startFastAndFuriousRace(mission: (typeof MISSIONS)[number]): void {
+    this.exitBuildingSilent();
     this.clearActiveRace();
 
     // Ensure player is seated in their race car cleanly on the starting grid facing East down Ocean Boulevard!
@@ -1583,6 +1980,7 @@ export class SinCityEngine {
   }
 
   private triggerGameOver(outcome: EndRunSnapshot['outcome'], reason: string, failedMissionId?: string): void {
+    this.exitBuildingSilent();
     this.clearActiveRace();
     if (failedMissionId) {
       this.lastFailedMissionId = failedMissionId;
@@ -1670,17 +2068,21 @@ export class SinCityEngine {
     } else if (outroId && STORY_SCENES[outroId]) {
       this.playStoryScene(outroId, this.playerX, this.playerZ);
     }
+    this.updateGpsVisuals();
     this.emitHud();
   }
 
   private persist(): void {
+    const saveX = this.activeInterior ? this.savedExteriorPos.x : this.playerX;
+    const saveZ = this.activeInterior ? this.savedExteriorPos.z : this.playerZ;
+    const saveYaw = this.activeInterior ? this.savedExteriorPos.yaw : this.playerYaw;
     this.progress = {
       ...this.progress,
       lastSavedAt: Date.now(),
       lastPosition: {
-        x: Math.round(this.playerX * 100) / 100,
-        z: Math.round(this.playerZ * 100) / 100,
-        yaw: Math.round(this.playerYaw * 1000) / 1000,
+        x: Math.round(saveX * 100) / 100,
+        z: Math.round(saveZ * 100) / 100,
+        yaw: Math.round(saveYaw * 1000) / 1000,
       },
       savedHp: Math.round(this.hp),
       savedArmor: Math.round(this.armor),
@@ -1740,7 +2142,7 @@ export class SinCityEngine {
   }
 
   private firePlayerWeapon(): void {
-    if (this.drivenVehicle || this.overlay !== 'none' || this.phase !== 'playing') return;
+    if (this.drivenVehicle || this.overlay !== 'none' || this.phase !== 'playing' || this.activeInterior) return;
     const def = WEAPONS[this.activeWeapon];
     if (this.fireCooldown > 0) return;
 
@@ -1761,7 +2163,22 @@ export class SinCityEngine {
     this.fireCooldown = 1 / (def.fireRate * rateBonus);
     this.audio.playWeapon(this.activeWeapon);
 
-    if (this.hasPointerMoved) {
+    if (this.virtualInput.firing) {
+      // Mobile aim-assist: lock onto nearest visible hostile within 32m
+      let bestDist = 32;
+      let targetNpc: NpcEntity | null = null;
+      for (const n of this.npcs) {
+        if (n.hp <= 0 || (n.role !== 'enforcer' && n.role !== 'heavy' && n.role !== 'police')) continue;
+        const d = Math.hypot(n.x - this.playerX, n.z - this.playerZ);
+        if (d < bestDist) {
+          bestDist = d;
+          targetNpc = n;
+        }
+      }
+      if (targetNpc) {
+        this.playerYaw = Math.atan2(targetNpc.x - this.playerX, targetNpc.z - this.playerZ);
+      }
+    } else if (this.hasPointerMoved) {
       const aim = this.getPointerWorldPoint();
       if (aim) {
         this.playerYaw = Math.atan2(aim.x - this.playerX, aim.z - this.playerZ);
@@ -1872,6 +2289,60 @@ export class SinCityEngine {
   }
 
   private computeActiveWaypoint(): WaypointInfo | null {
+    if (this.activeInterior) {
+      const kind = this.activeInterior.kind;
+      let tx: number | null = null;
+      let tz: number | null = null;
+      let label = '';
+      let travelRule: TravelRequirement = 'foot_required';
+
+      if (this.activeMission?.missionId === 'l1_market_sweep' && this.activeMission.stage === 0 && kind === 'market') {
+        const informant = this.activeInterior.npcs.find((n) => n.id.includes('informant'));
+        tx = informant ? informant.x : this.activeInterior.stationPoint.x;
+        tz = informant ? informant.z : this.activeInterior.stationPoint.z;
+        label = 'Speak with Rico’s Informant [T]';
+      } else if (this.activeMission?.missionId === 'j_rob_bank' && kind === 'bank') {
+        tx = this.activeInterior.stationPoint.x;
+        tz = this.activeInterior.stationPoint.z;
+        label = 'Vault Desk — Start Heist [E]';
+      } else if (this.activeMission?.missionId === 'j_attend_church' && kind === 'church') {
+        tx = this.activeInterior.stationPoint.x;
+        tz = this.activeInterior.stationPoint.z;
+        label = 'Sanctuary Altar — Attend Service [E]';
+      } else if (this.activeMission?.missionId === 'j_market_run' && kind === 'market') {
+        tx = this.activeInterior.stationPoint.x;
+        tz = this.activeInterior.stationPoint.z;
+        label = 'Market Stall — Buy Supplies [E]';
+      } else if (this.activeMission) {
+        tx = this.activeInterior.exitPoint.x;
+        tz = this.activeInterior.exitPoint.z;
+        label =
+          this.activeMission.missionId === 'l1_market_sweep' && this.activeMission.stage === 1
+            ? 'Exit Market -> 3 Cartel Dealers'
+            : `Exit Building -> ${this.activeMission.title}`;
+        travelRule = this.activeMission.travelRule;
+      } else if (this.progress.playMode === 'police_story') {
+        const ch = getCurrentStoryChapter(this.progress.completedMissions);
+        if (!this.progress.completedMissions.includes(ch.missionId)) {
+          tx = this.activeInterior.exitPoint.x;
+          tz = this.activeInterior.exitPoint.z;
+          label = `Exit Building -> Level ${ch.levelNumber} Start`;
+          travelRule = 'choice';
+        }
+      }
+
+      if (tx === null || tz === null) return null;
+      return {
+        x: tx,
+        z: tz,
+        label,
+        distanceMeters: Math.round(Math.hypot(tx - this.playerX, tz - this.playerZ)),
+        bearingRad: Math.atan2(tx - this.playerX, tz - this.playerZ),
+        travelRule,
+        routePoints: [],
+      };
+    }
+
     let tx: number | null = null;
     let tz: number | null = null;
     let label = '';
@@ -1941,19 +2412,62 @@ export class SinCityEngine {
     }
 
     if (tx === null || tz === null) return null;
-    const dx = tx - this.playerX;
-    const dz = tz - this.playerZ;
+    const roadPath = computeRoadPath(this.playerX, this.playerZ, tx, tz);
+    // Aim HUD compass cleanly toward the next road waypoint so it follows turns accurately
+    const steerTarget = roadPath.length >= 2 ? roadPath[1] : { x: tx, z: tz };
+    let totalRoadDist = 0;
+    for (let i = 0; i < roadPath.length - 1; i++) {
+      totalRoadDist += Math.hypot(
+        roadPath[i + 1].x - roadPath[i].x,
+        roadPath[i + 1].z - roadPath[i].z
+      );
+    }
     return {
       x: tx,
       z: tz,
       label,
-      distanceMeters: Math.round(Math.hypot(dx, dz)),
-      bearingRad: Math.atan2(dx, dz),
+      distanceMeters: Math.round(totalRoadDist > 0 ? totalRoadDist : Math.hypot(tx - this.playerX, tz - this.playerZ)),
+      bearingRad: Math.atan2(steerTarget.x - this.playerX, steerTarget.z - this.playerZ),
       travelRule,
+      routePoints: roadPath,
     };
   }
 
   private computeNearbyPrompt(): NearbyPrompt | null {
+    if (this.activeInterior) {
+      const st = this.activeInterior.stationPoint;
+      if (Math.hypot(this.playerX - st.x, this.playerZ - st.z) <= st.radius) {
+        return {
+          id: 'interior_station',
+          kind: 'interior_station',
+          keyLabel: 'E',
+          title: st.title,
+          subtitle: st.subtitle,
+        };
+      }
+      const ex = this.activeInterior.exitPoint;
+      if (Math.hypot(this.playerX - ex.x, this.playerZ - ex.z) <= ex.radius) {
+        return {
+          id: 'interior_exit',
+          kind: 'interior_exit',
+          keyLabel: 'E',
+          title: 'Exit to Sin City Street',
+          subtitle: `Step back outside ${this.activeInterior.name}`,
+        };
+      }
+      const nearNpc = this.findNearestTalkablePerson(4.8);
+      if (nearNpc) {
+        return {
+          id: nearNpc.id,
+          kind: 'talk_npc',
+          keyLabel: 'T',
+          title: `Speak with ${nearNpc.label}`,
+          subtitle: 'Press T or tap to ask why you’re here & get intel',
+        };
+      }
+      return null;
+    }
+
     if (this.drivenVehicle) {
       const garage = CITY_LANDMARKS.find((l) => l.kind === 'garage');
       if (garage && Math.hypot(this.drivenVehicle.x - garage.x, this.drivenVehicle.z - garage.z) < garage.radius + 3) {
@@ -1982,26 +2496,26 @@ export class SinCityEngine {
       return null;
     }
 
+    const enterableKinds = new Set(['bank', 'hospital', 'church', 'market', 'school', 'precinct']);
     for (const lm of CITY_LANDMARKS) {
-      if (!this.progress.unlockedDistricts.includes(lm.district)) continue;
       const dist = Math.hypot(this.playerX - lm.x, this.playerZ - lm.z);
       if (dist <= lm.radius) {
-        if (lm.kind === 'bank') {
-          if (this.progress.playMode === 'police_story') {
-            return {
-              id: lm.id,
-              kind: 'bank',
-              keyLabel: 'E',
-              title: 'First Sin Bank (Sin PD Protected)',
-              subtitle: 'Officer Mateo protects the bank · Rob in Joseph Line [J]',
-            };
-          }
+        if (enterableKinds.has(lm.kind)) {
           return {
             id: lm.id,
-            kind: 'bank',
+            kind: lm.kind,
             keyLabel: 'E',
-            title: this.bankHeistActive ? 'Vault Cracking...' : 'Rob First Sin Bank',
-            subtitle: this.bankHeistActive ? 'Hold off police!' : 'Crack vault for $1,500 cash',
+            title: `Enter ${lm.name}`,
+            subtitle: 'Walk inside · live NPCs & interior actions',
+          };
+        }
+        if (lm.kind === 'mission_giver') {
+          return {
+            id: lm.id,
+            kind: 'talk_npc',
+            keyLabel: 'T',
+            title: `Speak with ${lm.name}`,
+            subtitle: 'Press T / E or tap TALK to understand this meeting & mission',
           };
         }
         return {
@@ -2012,6 +2526,17 @@ export class SinCityEngine {
           subtitle: lm.subtitle,
         };
       }
+    }
+
+    const nearStreetNpc = this.findNearestTalkablePerson(4.4);
+    if (nearStreetNpc) {
+      return {
+        id: nearStreetNpc.id,
+        kind: 'talk_npc',
+        keyLabel: 'T',
+        title: `Speak with ${nearStreetNpc.label}`,
+        subtitle: 'Press T or tap to speak & get local Sin City intel',
+      };
     }
 
     for (const v of this.vehicles) {
@@ -2135,28 +2660,42 @@ export class SinCityEngine {
       if (this.playerHitFlash <= 0) this.playerRig.setHitFlash(false);
     }
 
-    if (this.drivenVehicle) {
-      this.updateDriving(dt);
-    } else {
+    if (this.activeInterior) {
       this.updateOnFoot(dt);
-      if (this.mouseDown || this.keys.has('KeyK')) {
-        this.firePlayerWeapon();
+      this.activeInterior.update(dt, this.elapsedTime, this.playerX, this.playerZ);
+      this.updateBankHeist(dt);
+      this.autoSaveTimer += dt;
+      if (this.autoSaveTimer >= 8) {
+        this.autoSaveTimer = 0;
+        this.persist();
       }
-    }
+      this.updateGpsVisuals();
+      this.updateParticles(dt);
+      this.updateCamera(dt);
+    } else {
+      if (this.drivenVehicle) {
+        this.updateDriving(dt);
+      } else {
+        this.updateOnFoot(dt);
+        if (this.mouseDown || this.keys.has('KeyK') || this.virtualInput.firing) {
+          this.firePlayerWeapon();
+        }
+      }
 
-    this.updateStreetRace(dt);
-    this.updateRouteObjectives(dt);
-    this.updateBankHeist(dt);
-    this.autoSaveTimer += dt;
-    if (this.autoSaveTimer >= 8) {
-      this.autoSaveTimer = 0;
-      this.persist();
+      this.updateStreetRace(dt);
+      this.updateRouteObjectives(dt);
+      this.updateBankHeist(dt);
+      this.autoSaveTimer += dt;
+      if (this.autoSaveTimer >= 8) {
+        this.autoSaveTimer = 0;
+        this.persist();
+      }
+      this.updateWantedAndPolice(dt);
+      this.updateNpcs(dt);
+      this.updateGpsVisuals();
+      this.updateParticles(dt);
+      this.updateCamera(dt);
     }
-    this.updateWantedAndPolice(dt);
-    this.updateNpcs(dt);
-    this.updateGpsVisuals();
-    this.updateParticles(dt);
-    this.updateCamera(dt);
 
     this.hudEmitAccum += dt;
     if (this.hudEmitAccum >= 0.1) {
@@ -2167,9 +2706,9 @@ export class SinCityEngine {
 
   private updateGpsVisuals(): void {
     const wp = this.computeActiveWaypoint();
-    if (!wp) {
+    if (!wp || this.activeInterior) {
       this.world.setWaypointTarget(0, 0, '#facc15', false);
-      this.gpsArrow3D.visible = false;
+      this.world.updateRoadPath([], this.elapsedTime, '#facc15', false);
       return;
     }
     const colorHex =
@@ -2179,14 +2718,7 @@ export class SinCityEngine {
           ? '#34d399'
           : '#facc15';
     this.world.setWaypointTarget(wp.x, wp.z, colorHex, true);
-    this.gpsArrow3D.visible = true;
-    const baseHeight = this.drivenVehicle ? 2.85 : 2.65;
-    this.gpsArrow3D.position.set(
-      this.playerX,
-      baseHeight + Math.sin(this.elapsedTime * 5) * 0.12,
-      this.playerZ
-    );
-    this.gpsArrow3D.rotation.y = wp.bearingRad;
+    this.world.updateRoadPath(wp.routePoints, this.elapsedTime, colorHex, true);
   }
 
   private updateStreetRace(dt: number): void {
@@ -2319,33 +2851,60 @@ export class SinCityEngine {
 
   private updateOnFoot(dt: number): void {
     this.audio.updateEngine(false, 0);
-    let mx = 0;
-    let mz = 0;
+    let mx = this.virtualInput.moveX;
+    let mz = this.virtualInput.moveZ;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) mz -= 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) mz += 1;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) mx -= 1;
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) mx += 1;
 
-    const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const analogMag = Math.hypot(this.virtualInput.moveX, this.virtualInput.moveZ);
+    const sprinting =
+      this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || analogMag > 0.82;
     const moveSpeed = sprinting ? 12.2 : 8.4;
 
-    if (mx !== 0 || mz !== 0) {
+    if (Math.abs(mx) > 0.05 || Math.abs(mz) > 0.05) {
       const len = Math.hypot(mx, mz);
+      const scale = Math.min(1, len);
       mx /= len;
       mz /= len;
-      const nextX = this.playerX + mx * moveSpeed * dt;
-      const nextZ = this.playerZ + mz * moveSpeed * dt;
-      const res = resolveWorldCollision(nextX, nextZ, 0.72, this.progress.unlockedDistricts, this.buildingBoxes);
-      const movedDist = Math.hypot(res.x - this.playerX, res.z - this.playerZ);
-      this.playerX = res.x;
-      this.playerZ = res.z;
-      this.walkPhase += movedDist * 2.5;
+      const nextX = this.playerX + mx * moveSpeed * scale * dt;
+      const nextZ = this.playerZ + mz * moveSpeed * scale * dt;
 
-      if (res.hitLockedGate && !this.notification) {
-        this.pushNotification('District Locked! Complete Police Story Levels to open Downtown Harbor & Mesa Strip.', 'gold');
+      if (this.activeInterior) {
+        const b = this.activeInterior.bounds;
+        let rx = Math.max(b.minX, Math.min(b.maxX, nextX));
+        let rz = Math.max(b.minZ, Math.min(b.maxZ, nextZ));
+        const r = 0.65;
+        for (const box of this.activeInterior.furnitureBoxes) {
+          const cx = Math.max(box.minX, Math.min(rx, box.maxX));
+          const cz = Math.max(box.minZ, Math.min(rz, box.maxZ));
+          const dx = rx - cx;
+          const dz = rz - cz;
+          const distSq = dx * dx + dz * dz;
+          if (distSq < r * r) {
+            if (distSq > 0.0001) {
+              const dist = Math.sqrt(distSq);
+              rx = cx + (dx / dist) * r;
+              rz = cz + (dz / dist) * r;
+            } else {
+              rz = box.maxZ + r;
+            }
+          }
+        }
+        const movedDist = Math.hypot(rx - this.playerX, rz - this.playerZ);
+        this.playerX = rx;
+        this.playerZ = rz;
+        this.walkPhase += movedDist * 2.5;
+      } else {
+        const res = resolveWorldCollision(nextX, nextZ, 0.72, this.progress.unlockedDistricts, this.buildingBoxes);
+        const movedDist = Math.hypot(res.x - this.playerX, res.z - this.playerZ);
+        this.playerX = res.x;
+        this.playerZ = res.z;
+        this.walkPhase += movedDist * 2.5;
       }
 
-      if (!this.mouseDown) {
+      if (!this.mouseDown && !this.virtualInput.firing) {
         const targetYaw = Math.atan2(mx, mz);
         const diff = Math.atan2(Math.sin(targetYaw - this.playerYaw), Math.cos(targetYaw - this.playerYaw));
         this.playerYaw += diff * (1 - Math.exp(-14 * dt));
@@ -2365,7 +2924,7 @@ export class SinCityEngine {
     }
     this.squashY += (1 - this.squashY) * (1 - Math.exp(-14 * dt));
 
-    const isMoving = mx !== 0 || mz !== 0;
+    const isMoving = Math.abs(mx) > 0.05 || Math.abs(mz) > 0.05;
     const moveRatio = isMoving ? (sprinting ? 1.0 : 0.65) : 0;
     animateHumanRig(this.playerRig, {
       time: this.elapsedTime,
@@ -2390,13 +2949,18 @@ export class SinCityEngine {
       this.progress.school
     );
 
-    const throttle =
+    const keyThrottle =
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
-    const steerInput =
+    const stickThrottle = Math.abs(this.virtualInput.moveZ) > 0.25 ? -this.virtualInput.moveZ : 0;
+    const throttle = Math.max(-1, Math.min(1, keyThrottle + this.virtualInput.throttle + stickThrottle));
+
+    const keySteer =
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0) -
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0);
-    const handbrake = this.keys.has('Space');
+    const stickSteer = Math.abs(this.virtualInput.moveX) > 0.08 ? -this.virtualInput.moveX : 0;
+    const steerInput = Math.max(-1, Math.min(1, keySteer + this.virtualInput.steer + stickSteer));
+    const handbrake = this.keys.has('Space') || this.virtualInput.handbrake;
 
     if (throttle > 0) {
       v.speed = Math.min(perf.topSpeed, v.speed + perf.accel * dt);
@@ -2483,7 +3047,10 @@ export class SinCityEngine {
     if (!this.bankHeistActive) return;
 
     const bank = CITY_LANDMARKS.find((l) => l.kind === 'bank')!;
-    const dist = Math.hypot(this.playerX - bank.x, this.playerZ - bank.z);
+    const dist =
+      this.activeInterior?.kind === 'bank'
+        ? 0
+        : Math.hypot(this.playerX - bank.x, this.playerZ - bank.z);
     if (dist > 28) {
       this.bankHeistActive = false;
       this.pushNotification('Left the Bank perimeter — Vault crack aborted!', 'crimson');
@@ -2828,7 +3395,14 @@ export class SinCityEngine {
   }
 
   private updateCamera(dt: number): void {
-    if (this.drivenVehicle) {
+    if (this.activeInterior) {
+      _camDesired.set(this.playerX * 0.48, 8.6, Math.max(7.6, this.playerZ + 10.4));
+      _camTarget.set(this.playerX * 0.65, 1.35, this.playerZ - 2.2);
+      if (Math.abs(this.camera.fov - 54) > 0.1) {
+        this.camera.fov += (54 - this.camera.fov) * (1 - Math.exp(-6 * dt));
+        this.camera.updateProjectionMatrix();
+      }
+    } else if (this.drivenVehicle) {
       const v = this.drivenVehicle;
       const distBack = 11.2;
       const height = 5.4;
@@ -2979,6 +3553,10 @@ export class SinCityEngine {
         cooldownRemaining: Math.max(0, this.bankHeistCooldown),
       },
       nearbyPrompt: this.computeNearbyPrompt(),
+      nearbyPerson: (() => {
+        const p = this.findNearestTalkablePerson(5.4);
+        return p ? { id: p.id, name: p.label } : null;
+      })(),
       notification: this.notification,
       playerX: this.playerX,
       playerZ: this.playerZ,
@@ -2991,6 +3569,13 @@ export class SinCityEngine {
       racesWon: this.progress.racesWon,
       deliveriesCompleted: this.progress.deliveriesCompleted,
       bestRaceTimeSec: this.progress.bestRaceTimeSec,
+      insideBuilding: this.activeInterior
+        ? {
+            kind: this.activeInterior.kind,
+            name: this.activeInterior.name,
+            npcCount: this.activeInterior.npcs.length,
+          }
+        : null,
       muted: this.audio.isMuted(),
     };
     this.callbacks.onHudUpdate(snapshot);
@@ -3085,6 +3670,8 @@ export class SinCityEngine {
       this.toggleVehicle();
     } else if (e.code === 'KeyE') {
       this.triggerInteract();
+    } else if (e.code === 'KeyT') {
+      this.talkToNearbyPerson();
     } else if (e.code === 'KeyG') {
       this.openGarageOverlay();
     } else if (e.code === 'KeyJ') {
@@ -3111,12 +3698,14 @@ export class SinCityEngine {
   private onWindowBlur = (): void => {
     this.keys.clear();
     this.mouseDown = false;
+    this.resetVirtualInput();
   };
 
   private onVisibilityChange = (): void => {
     if (document.hidden) {
       this.keys.clear();
       this.mouseDown = false;
+      this.resetVirtualInput();
     }
   };
 
@@ -3176,6 +3765,7 @@ export class SinCityEngine {
     window.removeEventListener('pointerup', this.onPointerUp);
     this.renderer.domElement.removeEventListener('wheel', this.onWheel);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
+    this.exitBuildingSilent();
     this.audio.dispose();
     this.textures.dispose();
     this.renderer.dispose();

@@ -10,7 +10,8 @@ export type ActiveOverlay =
   | 'church'
   | 'market'
   | 'cutscene'
-  | 'story_journal';
+  | 'story_journal'
+  | 'dialogue';
 
 export type PortraitId = 'mateo' | 'joseph' | 'rico' | 'elena' | 'salieri' | 'chief';
 
@@ -200,9 +201,22 @@ export interface ProfileStore {
   profiles: Record<string, SaveProgress>;
 }
 
+export type InteriorKind = 'bank' | 'hospital' | 'church' | 'market' | 'school' | 'precinct';
+
+export interface RoadPoint {
+  x: number;
+  z: number;
+}
+
 export interface NearbyPrompt {
   id: string;
-  kind: LandmarkKind | 'vehicle' | 'barrier';
+  kind:
+    | LandmarkKind
+    | 'vehicle'
+    | 'barrier'
+    | 'interior_station'
+    | 'interior_exit'
+    | 'talk_npc';
   keyLabel: string;
   title: string;
   subtitle: string;
@@ -220,8 +234,9 @@ export interface WaypointInfo {
   z: number;
   label: string;
   distanceMeters: number;
-  bearingRad: number; // angle from player to target in world space
+  bearingRad: number; // angle from player toward the next turn along the road path
   travelRule: TravelRequirement;
+  routePoints: RoadPoint[];
 }
 
 export interface RaceHudState {
@@ -281,6 +296,11 @@ export interface HudSnapshot {
   wantedStars: number;
   district: DistrictId;
   districtLabel: string;
+  insideBuilding: {
+    kind: InteriorKind;
+    name: string;
+    npcCount: number;
+  } | null;
   mode: 'foot' | 'driving';
   speedMph: number;
   vehicleName: string;
@@ -296,6 +316,7 @@ export interface HudSnapshot {
   race: RaceHudState;
   bankHeist: BankHeistState;
   nearbyPrompt: NearbyPrompt | null;
+  nearbyPerson: { id: string; name: string } | null;
   notification: { text: string; tone: 'gold' | 'emerald' | 'crimson' | 'cyan'; id: number } | null;
   playerX: number;
   playerZ: number;

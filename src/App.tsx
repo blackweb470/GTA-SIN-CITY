@@ -3,10 +3,13 @@ import { ChurchModal, MarketModal } from './components/ChurchMarketModals';
 import { GarageModal } from './components/GarageModal';
 import { GameHud } from './components/GameHud';
 import { HospitalModal } from './components/HospitalModal';
+import { MobileControls } from './components/MobileControls';
+import { NpcDialogueModal } from './components/NpcDialogueModal';
 import { SchoolModal } from './components/SchoolModal';
 import { GameOverModal, PauseModal } from './components/StatusModals';
 import { CutsceneOverlay, StoryJournalModal } from './components/StoryOverlay';
 import { TitleScreen } from './components/TitleScreen';
+import type { NpcConversation } from './game/npcDialogue';
 import { createDefaultCustomization, DEFAULT_PROFILE_ID } from './game/rules';
 import type {
   ActiveOverlay,
@@ -38,7 +41,7 @@ const INITIAL_HUD: HudSnapshot = {
   activeWeapon: 'pistol',
   ammo: { fists: 999, pistol: 120, smg: 240, shotgun: 64, carbine: 200 },
   unlockedWeapons: ['fists', 'pistol'],
-  unlockedDistricts: ['ocean_strip'],
+  unlockedDistricts: ['ocean_strip', 'downtown_harbor', 'mesa_strip'],
   completedMissions: [],
   storyChapterTitle: 'Level 1: Market Undercover',
   storyChapterHint: 'Meet Rico (1) or press J for Mission Dispatch.',
@@ -47,6 +50,7 @@ const INITIAL_HUD: HudSnapshot = {
   race: { active: false, position: 1, totalRacers: 4, checkpoint: 0, totalCheckpoints: 7, elapsedSec: 0 },
   bankHeist: { active: false, timeRemaining: 0, totalTime: 10, cooldownRemaining: 0 },
   nearbyPrompt: null,
+  nearbyPerson: null,
   notification: null,
   playerX: -7.5,
   playerZ: 24,
@@ -59,6 +63,7 @@ const INITIAL_HUD: HudSnapshot = {
   racesWon: 0,
   deliveriesCompleted: 0,
   bestRaceTimeSec: null,
+  insideBuilding: null,
   muted: false,
 };
 
@@ -69,9 +74,18 @@ export default function App() {
   const [phase, setPhase] = useState<GamePhase>('title');
   const [overlay, setOverlay] = useState<ActiveOverlay>('none');
   const [activeStoryScene, setActiveStoryScene] = useState<StoryScene | null>(null);
+  const [activeConversation, setActiveConversation] = useState<NpcConversation | null>(null);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [endSnapshot, setEndSnapshot] = useState<EndRunSnapshot | null>(null);
   const [profiles, setProfiles] = useState<UserProfileSummary[]>([]);
+  const [touchControlsEnabled, setTouchControlsEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.matchMedia?.('(pointer: coarse)').matches ||
+      navigator.maxTouchPoints > 0 ||
+      window.innerWidth < 820
+    );
+  });
 
   const refreshProfiles = () => {
     if (engineRef.current) {
@@ -90,9 +104,10 @@ export default function App() {
 
     const engine = new SinCityEngine(mountEl, {
       onHudUpdate: (nextHud) => setHud(nextHud),
-      onOverlayChange: (nextOverlay, _landmark, scene) => {
+      onOverlayChange: (nextOverlay, _landmark, scene, conversation) => {
         setOverlay(nextOverlay);
         if (scene) setActiveStoryScene(scene);
+        if (conversation) setActiveConversation(conversation);
         if (nextOverlay === 'story_journal') {
           setProfiles(engine.getProfileSummaries());
         }
@@ -115,6 +130,22 @@ export default function App() {
       engine.startGame(false, params.get('prologue') !== '1', requestedMode);
       if (params.get('race') === '1') {
         engine.acceptMission('j_fast_race');
+      } else if (params.get('mission')) {
+        engine.acceptMission(params.get('mission')!);
+      }
+      const enterKind = params.get('enter');
+      if (
+        enterKind === 'bank' ||
+        enterKind === 'hospital' ||
+        enterKind === 'church' ||
+        enterKind === 'market' ||
+        enterKind === 'school' ||
+        enterKind === 'precinct'
+      ) {
+        engine.enterBuilding(enterKind);
+      }
+      if (params.get('talk') === '1') {
+        engine.talkToNearbyPerson(true);
       }
     }
 
@@ -162,15 +193,44 @@ export default function App() {
 
       {/* Active Playing HUD */}
       {phase === 'playing' && overlay === 'none' && (
-        <GameHud
-          hud={hud}
-          onSelectWeapon={(w) => engineRef.current?.selectWeapon(w)}
-          onInteract={() => engineRef.current?.triggerInteract()}
-          onToggleVehicle={() => engineRef.current?.toggleVehicle()}
-          onOpenGarage={() => engineRef.current?.openGarageOverlay()}
-          onOpenStory={() => engineRef.current?.openStoryJournal()}
-          onToggleMute={() => engineRef.current?.toggleMute()}
-          onPause={() => engineRef.current?.setPaused(true)}
+        <>
+          <GameHud
+            hud={hud}
+            touchControlsEnabled={touchControlsEnabled}
+            onToggleTouchControls={() => setTouchControlsEnabled((v) => !v)}
+            onSelectWeapon={(w) => engineRef.current?.selectWeapon(w)}
+            onInteract={() => engineRef.current?.triggerInteract()}
+            onTalk={() => engineRef.current?.talkToNearbyPerson()}
+            onToggleVehicle={() => engineRef.current?.toggleVehicle()}
+            onExitBuilding={() => engineRef.current?.exitBuilding()}
+            onOpenGarage={() => engineRef.current?.openGarageOverlay()}
+            onOpenStory={() => engineRef.current?.openStoryJournal()}
+            onToggleMute={() => engineRef.current?.toggleMute()}
+            onPause={() => engineRef.current?.setPaused(true)}
+          />
+          {touchControlsEnabled && (
+            <MobileControls
+              mode={hud.mode}
+              insideBuilding={Boolean(hud.insideBuilding)}
+              nearbyPrompt={hud.nearbyPrompt}
+              nearbyPerson={hud.nearbyPerson}
+              onVirtualInput={(patch) => engineRef.current?.setVirtualInput(patch)}
+              onJump={() => engineRef.current?.triggerJump()}
+              onToggleVehicle={() => engineRef.current?.toggleVehicle()}
+              onInteract={() => engineRef.current?.triggerInteract()}
+              onTalk={() => engineRef.current?.talkToNearbyPerson()}
+              onExitBuilding={() => engineRef.current?.exitBuilding()}
+            />
+          )}
+        </>
+      )}
+
+      {/* Press-to-Speak NPC Conversation Modal (explains why you meet this person & place) */}
+      {phase === 'playing' && overlay === 'dialogue' && activeConversation && (
+        <NpcDialogueModal
+          conversation={activeConversation}
+          onChooseAction={(opt) => engineRef.current?.handleDialogueAction(opt)}
+          onClose={() => engineRef.current?.closeOverlay()}
         />
       )}
 
