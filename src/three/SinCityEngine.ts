@@ -449,9 +449,11 @@ export class SinCityEngine {
     window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('beforeunload', this.onBeforeUnload);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
+    this.renderer.domElement.style.touchAction = 'none';
     this.renderer.domElement.addEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
     this.renderer.domElement.addEventListener('wheel', this.onWheel, { passive: true });
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
 
@@ -3710,12 +3712,14 @@ export class SinCityEngine {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
     this.pointerClientX = e.clientX;
     this.pointerClientY = e.clientY;
     this.hasPointerMoved = true;
   };
 
   private onPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
     if (e.button !== 0 || this.phase !== 'playing' || this.overlay !== 'none') return;
     this.pointerClientX = e.clientX;
     this.pointerClientY = e.clientY;
@@ -3763,6 +3767,7 @@ export class SinCityEngine {
     this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove);
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerUp);
     this.renderer.domElement.removeEventListener('wheel', this.onWheel);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.exitBuildingSilent();
