@@ -9,6 +9,23 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'resolve-social-share-meta-urls',
+        transformIndexHtml(html: string): string {
+          const rawOrigin =
+            process.env.URL ||
+            process.env.DEPLOY_PRIME_URL ||
+            process.env.APP_URL ||
+            process.env.VITE_SITE_URL ||
+            '';
+          const siteOrigin = rawOrigin.replace(/\/+$/, '');
+          const ogImageUrl = siteOrigin ? `${siteOrigin}/og-cover.jpg` : '/og-cover.jpg';
+          const siteUrl = siteOrigin ? `${siteOrigin}/` : '/';
+          return html
+            .replace(/__OG_IMAGE_URL__/g, ogImageUrl)
+            .replace(/__SITE_URL__/g, siteUrl);
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
